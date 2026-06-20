@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+
+# Episodic memory and research output -- generated at runtime, not source.
+.agent/sessions/
+notes/
