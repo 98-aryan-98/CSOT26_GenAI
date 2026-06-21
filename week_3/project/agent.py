@@ -58,7 +58,12 @@ def create_session() -> str:
     return uuid.uuid4().hex[:8]
 
 
-def save_session(session_id: str, messages: list, title: str = "Untitled") -> None:
+def save_session(
+    session_id: str,
+    messages: list,
+    title: str = "Untitled",
+    tool_events: list | None = None,
+) -> None:
     """Write session JSON to .agent/sessions/{id}.json"""
     path = os.path.join(SESSIONS_DIR, f"{session_id}.json")
     now = datetime.now(timezone.utc).isoformat()
@@ -67,8 +72,10 @@ def save_session(session_id: str, messages: list, title: str = "Untitled") -> No
         with open(path, "r") as f:
             existing = json.load(f)
         created_at = existing.get("created_at", now)
+        existing_tool_events = existing.get("tool_events", [])
     else:
         created_at = now
+        existing_tool_events = []
 
     session = {
         "id": session_id,
@@ -76,6 +83,7 @@ def save_session(session_id: str, messages: list, title: str = "Untitled") -> No
         "created_at": created_at,
         "updated_at": now,
         "messages": messages,
+        "tool_events": tool_events if tool_events is not None else existing_tool_events,
     }
     with open(path, "w") as f:
         json.dump(session, f, indent=2)
@@ -148,15 +156,22 @@ class Agent:
             self.session_id = session_id
             self.messages = session["messages"]
             self.title = session.get("title", "Untitled")
+            self.tool_log = session.get("tool_events", [])
         else:
             self.session_id = create_session()
             self.messages = [{"role": "system", "content": build_system_prompt()}]
             self.title = "Untitled"
+            self.tool_log = []
 
     def chat(self, user_message: str) -> str:
         self.messages.append({"role": "user", "content": user_message})
+        save_session(
+            self.session_id, self.messages, title=self.title, tool_events=self.tool_log
+        )
         answer = self._run_loop()
-        save_session(self.session_id, self.messages, title=self.title)
+        save_session(
+            self.session_id, self.messages, title=self.title, tool_events=self.tool_log
+        )
         return answer
 
     def run_once(self, prompt: str) -> str:
@@ -191,6 +206,21 @@ class Agent:
                             "content": result,
                         }
                     )
+                    self.tool_log.append(
+                        {
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "tool": tool_call.function.name,
+                            "arguments": tool_call.function.arguments,
+                            "result_preview": str(result)[:300],
+                        }
+                    )
+                save_session(
+                    self.session_id,
+                    self.messages,
+                    title=self.title,
+                    tool_events=self.tool_log,
+                )
+
             elif finish_reason == "stop":
                 self.messages.append(message.model_dump(exclude_none=True))
                 return message.content
@@ -231,7 +261,9 @@ class REPLAgent(Agent):
     """Terminal REPL + one-shot CLI."""
 
     def run(self) -> None:
-        print(f"Research Desk [{self.session_id}] — /quit to exit")
+        print(
+            f"Research Desk [{self.session_id}: {self.title}] — /quit to exit, /sessions, /resume <id>"
+        )
         while True:
             try:
                 user_input = input("> ").strip()
@@ -240,12 +272,77 @@ class REPLAgent(Agent):
                 break
             if not user_input or user_input in ("/quit", "/exit"):
                 break
-            print(self.chat(user_input))
+            if user_input == "/sessions":
+                self._print_sessions()
+                continue
+            if user_input.startswith("/resume"):
+                parts = user_input.split(maxsplit=1)
+                if len(parts) != 2:
+                    print("Usage: /resume <session_id>\n")
+                    continue
+                self._resume(parts[1].strip())
+                continue
+            was_untitled = self.title == "Untitled"
+            answer = self.chat(user_input)
+            print(answer)
+
+            if was_untitled and len(self.messages) >= 3:
+                self._maybe_auto_title()
             print()
+
+    def _print_sessions(self) -> None:
+        sessions = list_sessions()
+        if not sessions:
+            print("No saved sessions yet.\n")
+            return
+        print("Saved sessions:")
+        for s in sessions:
+            marker = " (current)" if s["id"] == self.session_id else ""
+            print(f" {s['id']} {s['title']} -updated {s['updated_at']}{marker}")
+        print()
+
+    def _resume(self, session_id: str) -> None:
+        try:
+            session = load_session(session_id)
+        except FileNotFoundError as e:
+            print(f"{e}\n")
+            return
+        self.session_id = session_id
+        self.messages = session["messages"]
+        self.title = session.get("title", "Untitled")
+        print(f"Resumed [{self.session_id}: {self.title}]\n")
+
+    def _maybe_auto_title(self) -> None:
+        try:
+            title_promt = [
+                {
+                    "role": "system",
+                    "content": "Reply with ONLY a concise 5-word-or-fewer title for this conversation. No punctuation, no quotes.",
+                },
+                {"role": "user", "content": self.messages[1]["content"]},
+                {
+                    "role": "assistant",
+                    "content": str(self.messages[-1].get("content") or ""),
+                },
+            ]
+            response = client.chat.completions.create(model=MODEL, messages=title_promt)
+            title = response.choices[0].message.content.strip().strip('"')
+            if title:
+                self.title = title
+                save_session(
+                    self.session_id,
+                    self.messages,
+                    title=self.title,
+                    tool_events=self.tool_log,
+                )
+        except Exception:
+            pass
 
     def _emit(self, event: str, **data) -> None:
         if event == "tool_call":
-            print(f"  [tool] {data.get('name')}", file=sys.stderr)
+            print(
+                f"  [tool] {data.get('name')}({data.get('arguments')})", file=sys.stderr
+            )
         elif event == "tool_result":
             preview = str(data.get("result"))[:200]
             print(f"  [result] {data.get('name')}: {preview}", file=sys.stderr)
