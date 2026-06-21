@@ -11,7 +11,6 @@ Tasks:
   4. Ctrl+L / Ctrl+K / Ctrl+Q from Week 2
 """
 
-import json
 import os
 from datetime import datetime
 
@@ -21,20 +20,27 @@ from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.widgets import Header, Footer, Input, RichLog
 
-from agent import Agent
+from agent import Agent, DEFAULT_MODEL
 
 
 class TUIAgent(Agent):
     """Textual full-screen UI. Adds presentation only -- no loop/tool logic here."""
 
-    def __init__(self, workspace: str = ".", session_id: str | None = None):
-        super().__init__(workspace=workspace, session_id=session_id)
+    def __init__(
+        self,
+        workspace: str = ".",
+        session_id: str | None = None,
+        model: str = DEFAULT_MODEL,
+    ):
+        # All session/loop/tool state comes from Agent.__init__ unchanged.
+        super().__init__(workspace=workspace, session_id=session_id, model=model)
         self._app: "ResearchDeskApp | None" = None
 
     def _emit(self, event: str, **data) -> None:
         """Route tool activity into the TUI's tool-log panel instead of stderr."""
         if self._app is None:
-            return
+            return  # not yet attached to a running app
+
         if event == "tool_call":
             self._app.log_tool_call(data.get("name"), data.get("arguments"))
         elif event == "tool_result":
@@ -72,6 +78,9 @@ class ResearchDeskApp(App):
     """
 
     BINDINGS = [
+        # priority=True so these win over the focused Input widget's own
+        # bindings -- Textual's Input has a built-in ctrl+k ("delete to end
+        # of line") that would otherwise swallow the keypress first.
         Binding("ctrl+l", "clear_display", "Clear display", priority=True),
         Binding("ctrl+k", "clear_history", "Clear history", priority=True),
         Binding("ctrl+s", "save_notes", "Save notes", priority=True),

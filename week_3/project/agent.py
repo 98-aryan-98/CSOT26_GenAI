@@ -49,7 +49,7 @@ client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=os.environ["OPENROUTER_API_KEY"],
 )
-MODEL = "deepseek/deepseek-v4-flash"
+DEFAULT_MODEL = os.environ.get("RESEARCH_DESK_MODEL", "deepseek/deepseek-v4-flash")
 
 
 def create_session() -> str:
@@ -149,8 +149,14 @@ TOOL_REGISTRY = {
 class Agent:
     """Core agent: loop, tools, sessions. No UI."""
 
-    def __init__(self, workspace: str = ".", session_id: str | None = None):
+    def __init__(
+        self,
+        workspace: str = ".",
+        session_id: str | None = None,
+        model: str = DEFAULT_MODEL,
+    ):
         self.workspace = os.path.abspath(workspace)
+        self.model = model
         if session_id:
             session = load_session(session_id)
             self.session_id = session_id
@@ -164,6 +170,8 @@ class Agent:
             self.tool_log = []
 
     def chat(self, user_message: str) -> str:
+        was_untitled = self.title == "Untitled"
+
         self.messages.append({"role": "user", "content": user_message})
         save_session(
             self.session_id, self.messages, title=self.title, tool_events=self.tool_log
@@ -172,7 +180,49 @@ class Agent:
         save_session(
             self.session_id, self.messages, title=self.title, tool_events=self.tool_log
         )
+
+        if was_untitled and len(self.messages) >= 3:
+            self._maybe_auto_title()
+
         return answer
+
+    def _maybe_auto_title(self) -> None:
+        """
+        After the first exchange in a fresh session, ask the model for a short
+        title and save it. Best-effort: if this fails for any reason, the
+        session just keeps its "Untitled" title rather than raising -- this
+        runs inside chat(), so an exception here would otherwise take down
+        an answer the user already received.
+        """
+        try:
+            title_prompt = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Reply with ONLY a concise 5-word-or-fewer title for "
+                        "this conversation. No punctuation, no quotes."
+                    ),
+                },
+                {"role": "user", "content": self.messages[1]["content"]},
+                {
+                    "role": "assistant",
+                    "content": str(self.messages[-1].get("content") or ""),
+                },
+            ]
+            response = client.chat.completions.create(
+                model=self.model, messages=title_prompt
+            )
+            title = response.choices[0].message.content.strip().strip('"')
+            if title:
+                self.title = title
+                save_session(
+                    self.session_id,
+                    self.messages,
+                    title=self.title,
+                    tool_events=self.tool_log,
+                )
+        except Exception:
+            pass
 
     def run_once(self, prompt: str) -> str:
         return self.chat(prompt)
@@ -180,7 +230,7 @@ class Agent:
     def _run_loop(self) -> str:
         for _ in range(MAX_ITERATIONS):
             response = client.chat.completions.create(
-                model=MODEL,
+                model=self.model,
                 messages=self.messages,
                 tools=TOOLS,
             )
@@ -282,12 +332,8 @@ class REPLAgent(Agent):
                     continue
                 self._resume(parts[1].strip())
                 continue
-            was_untitled = self.title == "Untitled"
             answer = self.chat(user_input)
             print(answer)
-
-            if was_untitled and len(self.messages) >= 3:
-                self._maybe_auto_title()
             print()
 
     def _print_sessions(self) -> None:
@@ -312,32 +358,6 @@ class REPLAgent(Agent):
         self.title = session.get("title", "Untitled")
         print(f"Resumed [{self.session_id}: {self.title}]\n")
 
-    def _maybe_auto_title(self) -> None:
-        try:
-            title_promt = [
-                {
-                    "role": "system",
-                    "content": "Reply with ONLY a concise 5-word-or-fewer title for this conversation. No punctuation, no quotes.",
-                },
-                {"role": "user", "content": self.messages[1]["content"]},
-                {
-                    "role": "assistant",
-                    "content": str(self.messages[-1].get("content") or ""),
-                },
-            ]
-            response = client.chat.completions.create(model=MODEL, messages=title_promt)
-            title = response.choices[0].message.content.strip().strip('"')
-            if title:
-                self.title = title
-                save_session(
-                    self.session_id,
-                    self.messages,
-                    title=self.title,
-                    tool_events=self.tool_log,
-                )
-        except Exception:
-            pass
-
     def _emit(self, event: str, **data) -> None:
         if event == "tool_call":
             print(
@@ -354,16 +374,22 @@ def main():
     parser.add_argument(
         "--session", type=str, default=None, help="Resume an existing session by id"
     )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=DEFAULT_MODEL,
+        help=f"OpenRouter model to use (default: {DEFAULT_MODEL}, or set RESEARCH_DESK_MODEL env var)",
+    )
     parser.add_argument("prompt", nargs="*", help="One-shot question (omit for REPL)")
     args = parser.parse_args()
 
     if args.tui:
         from tui import TUIAgent
 
-        TUIAgent(session_id=args.session).run()
+        TUIAgent(session_id=args.session, model=args.model).run()
         return
 
-    agent = REPLAgent(session_id=args.session)
+    agent = REPLAgent(session_id=args.session, model=args.model)
 
     if args.prompt:
         print(agent.run_once(" ".join(args.prompt)))
